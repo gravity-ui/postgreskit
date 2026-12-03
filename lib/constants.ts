@@ -22,6 +22,7 @@ export const defaultDispatcherOptions: PDOptions = {
     suppressHealthcheckStatusLogs: false,
     beforeTerminate: () => Promise.resolve(),
     topologyMode: 'primary-replica',
+    latencyToleranceMs: 0,
 };
 
 export const defaultExLogger: ExLogger = {
