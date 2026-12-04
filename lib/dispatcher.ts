@@ -72,7 +72,7 @@ export class PGDispatcher {
     private isInit = false;
     private isTerminating = false;
     private readonly latencyToleranceMs: number;
-    private selectedReplica?: PDConnection;
+    private cachedConnection?: PDConnection;
 
     constructor({
         connections = [],
@@ -175,7 +175,7 @@ export class PGDispatcher {
         this.checkConnectionsAvailability();
 
         if (this.isProxyMode) {
-            return this.fastestHealthyConnection.knex;
+            return this.selectedHealthyConnection.knex;
         }
 
         const primaryConnections = this.connections.filter((c) => c.primary);
@@ -201,12 +201,12 @@ export class PGDispatcher {
         this.checkConnectionsAvailability();
 
         if (this.isProxyMode) {
-            return this.fastestHealthyConnection.knex;
+            return this.selectedHealthyConnection.knex;
         }
 
         const replicaConnections = this.healthyConnections.filter((c) => !c.primary);
         if (replicaConnections.length) {
-            return this.selectFastestConnection(replicaConnections).knex;
+            return this.selectConnectionWithinLatencyWindow(replicaConnections).knex;
         }
 
         if (this.connections.length > 1) {
@@ -238,7 +238,7 @@ export class PGDispatcher {
                 }),
             );
             Promise.all(checkups).then(() => {
-                this.selectedReplica = undefined;
+                this.cachedConnection = undefined;
                 // Connections hold shared current state; this is not an isolated per-cycle result.
                 const status = this.getHealthcheckStatus();
                 if (!this.options.suppressHealthcheckStatusLogs) {
@@ -401,27 +401,27 @@ export class PGDispatcher {
         return this.options.topologyMode === 'proxy';
     }
 
-    private get fastestHealthyConnection() {
-        return this.selectFastestConnection(this.healthyConnections);
+    private get selectedHealthyConnection() {
+        return this.selectConnectionWithinLatencyWindow(this.healthyConnections);
     }
 
-    private selectFastestConnection(candidates: PDConnection[]) {
-        if (this.selectedReplica && candidates.includes(this.selectedReplica)) {
-            return this.selectedReplica;
+    private selectConnectionWithinLatencyWindow(candidates: PDConnection[]) {
+        if (this.cachedConnection && candidates.includes(this.cachedConnection)) {
+            return this.cachedConnection;
         }
 
         if (candidates.length === 1) {
-            this.selectedReplica = candidates[0];
-            return this.selectedReplica;
+            this.cachedConnection = candidates[0];
+            return this.cachedConnection;
         }
 
         const minLatency = candidates.reduce((min, c) => Math.min(min, c.latency), Infinity);
         const maxLatency = minLatency + this.latencyToleranceMs;
         const eligible = candidates.filter((c) => c.latency <= maxLatency);
 
-        this.selectedReplica = eligible[Math.floor(Math.random() * eligible.length)];
+        this.cachedConnection = eligible[Math.floor(Math.random() * eligible.length)];
 
-        return this.selectedReplica;
+        return this.cachedConnection;
     }
 
     private checkConnectionsAvailability() {
