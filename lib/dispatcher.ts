@@ -4,7 +4,6 @@ import knexBuilder from 'knex';
 import type {Knex} from 'knex';
 
 import type {
-    BalancingStrategy,
     Dict,
     ExLogger,
     PDOptions,
@@ -50,38 +49,12 @@ interface PDCheckupResult {
     primary: boolean;
 }
 
-// returns the first connection with the lowest latency, so ties go to the earliest one
-function fastestConnection(candidates: PDConnection[]) {
-    let fastest = candidates[0];
-
-    for (const candidate of candidates) {
-        if (candidate.latency < fastest.latency) {
-            fastest = candidate;
-        }
+function validateLatencyToleranceMs(latencyToleranceMs: number): number {
+    if (!Number.isFinite(latencyToleranceMs) || latencyToleranceMs < 0) {
+        throw new Error('latencyToleranceMs must be a non-negative finite number');
     }
 
-    return fastest;
-}
-
-function validateBalancingStrategy(strategy?: BalancingStrategy): BalancingStrategy {
-    if (strategy?.kind !== 'round-robin') {
-        return {kind: 'fastest'};
-    }
-
-    const {latencyToleranceMs} = strategy;
-
-    if (
-        latencyToleranceMs !== undefined &&
-        (!Number.isFinite(latencyToleranceMs) || latencyToleranceMs < 0)
-    ) {
-        throw new Error(
-            `balancingStrategy.latencyToleranceMs must be a non-negative finite number, got ${String(
-                latencyToleranceMs,
-            )}`,
-        );
-    }
-
-    return {kind: 'round-robin', latencyToleranceMs};
+    return latencyToleranceMs;
 }
 
 export class PDError extends Error {
@@ -98,8 +71,8 @@ export class PGDispatcher {
     private hcTimer?: Timeout | null;
     private isInit = false;
     private isTerminating = false;
-    private readonly balancingStrategy: BalancingStrategy;
-    private balancingCursor = 0;
+    private readonly latencyToleranceMs: number;
+    private cachedConnection?: PDConnection;
 
     constructor({
         connections = [],
@@ -113,7 +86,7 @@ export class PGDispatcher {
             throw new Error('Empty connections list is not allowed');
         }
 
-        this.balancingStrategy = validateBalancingStrategy(options.balancingStrategy);
+        this.latencyToleranceMs = validateLatencyToleranceMs(options.latencyToleranceMs);
 
         this.connections = connections.map((connectionString) => {
             const url = new URL(connectionString);
@@ -202,7 +175,7 @@ export class PGDispatcher {
         this.checkConnectionsAvailability();
 
         if (this.isProxyMode) {
-            return this.selectConnection(this.healthyConnections).knex;
+            return this.selectedHealthyConnection.knex;
         }
 
         const primaryConnections = this.connections.filter((c) => c.primary);
@@ -228,14 +201,14 @@ export class PGDispatcher {
         this.checkConnectionsAvailability();
 
         if (this.isProxyMode) {
-            return this.selectConnection(this.healthyConnections).knex;
+            return this.selectedHealthyConnection.knex;
         }
 
         const replicaConnections = this.healthyConnections.filter((c) => !c.primary);
-
         if (replicaConnections.length) {
-            return this.selectConnection(replicaConnections).knex;
+            return this.selectConnectionWithinLatencyWindow(replicaConnections).knex;
         }
+
         if (this.connections.length > 1) {
             this.logger.error({message: 'No alive replica available, using master for read'});
         }
@@ -265,6 +238,7 @@ export class PGDispatcher {
                 }),
             );
             Promise.all(checkups).then(() => {
+                this.cachedConnection = undefined;
                 // Connections hold shared current state; this is not an isolated per-cycle result.
                 const status = this.getHealthcheckStatus();
                 if (!this.options.suppressHealthcheckStatusLogs) {
@@ -427,32 +401,27 @@ export class PGDispatcher {
         return this.options.topologyMode === 'proxy';
     }
 
-    // `candidates` must be non-empty.
-    private selectConnection(candidates: PDConnection[]) {
-        const strategy = this.balancingStrategy;
-
-        if (strategy.kind === 'round-robin') {
-            return this.selectRoundRobin(candidates, strategy.latencyToleranceMs);
-        }
-
-        return fastestConnection(candidates);
+    private get selectedHealthyConnection() {
+        return this.selectConnectionWithinLatencyWindow(this.healthyConnections);
     }
 
-    // Rotates between all connections or, when `latencyToleranceMs` is set, only those whose
-    // latest health-check latency is within `latencyToleranceMs` of the fastest one.
-    private selectRoundRobin(candidates: PDConnection[], latencyToleranceMs?: number) {
-        let eligible = candidates;
-
-        if (latencyToleranceMs !== undefined) {
-            const minLatency = fastestConnection(candidates).latency;
-            eligible = candidates.filter((c) => c.latency <= minLatency + latencyToleranceMs);
+    private selectConnectionWithinLatencyWindow(candidates: PDConnection[]) {
+        if (this.cachedConnection && candidates.includes(this.cachedConnection)) {
+            return this.cachedConnection;
         }
 
-        // the window may shrink between health checks, so wrap the stored position into it
-        const index = this.balancingCursor % eligible.length;
-        this.balancingCursor = index + 1;
+        if (candidates.length === 1) {
+            this.cachedConnection = candidates[0];
+            return this.cachedConnection;
+        }
 
-        return eligible[index];
+        const minLatency = candidates.reduce((min, c) => Math.min(min, c.latency), Infinity);
+        const maxLatency = minLatency + this.latencyToleranceMs;
+        const eligible = candidates.filter((c) => c.latency <= maxLatency);
+
+        this.cachedConnection = eligible[Math.floor(Math.random() * eligible.length)];
+
+        return this.cachedConnection;
     }
 
     private checkConnectionsAvailability() {

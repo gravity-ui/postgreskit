@@ -5,7 +5,6 @@ jest.mock('knex', () => jest.fn());
 const knexBuilder = require('knex');
 
 const {defaultDispatcherOptions} = require('../build/constants');
-const {initDB} = require('../build/core');
 const {PGDispatcher} = require('../build/dispatcher');
 
 const activeDispatchers = [];
@@ -324,182 +323,116 @@ describe('PGDispatcher healthcheck timer cleanup', () => {
     });
 });
 
-describe('PGDispatcher balancing strategies', () => {
-    function pick(dispatcher, role, times) {
-        return Array.from({length: times}, () => dispatcher[role]);
-    }
+describe('PGDispatcher fastest balancing', () => {
+    beforeEach(() => {
+        jest.useFakeTimers();
+    });
 
-    // health-check latencies are measured with real timers; pin them to avoid jitter
-    function setLatencies(dispatcher, latencies) {
-        dispatcher.connections.forEach((connection, index) => {
-            connection.latency = latencies[index];
-        });
-    }
+    afterEach(() => {
+        jest.restoreAllMocks();
+        jest.useRealTimers();
+    });
 
-    function createReplicaSet(replicaCount, options) {
+    test('reports unavailability even while a proxy selection is cached', async () => {
+        const proxy = createKnex(() => Promise.resolve({rows: [{value: 1}]}));
+        const {dispatcher} = createDispatcher([proxy], {topologyMode: 'proxy'});
+
+        await dispatcher.ready();
+        expect(dispatcher.replica).toBe(proxy);
+
+        // A probe updates availability before the healthcheck clears the cached selection.
+        dispatcher.connections[0].healthy = false;
+
+        for (const role of ['primary', 'replica']) {
+            expect(() => dispatcher[role]).toThrow(
+                expect.objectContaining({code: 'ERR_DB_NOT_AVAILABLE'}),
+            );
+        }
+    });
+
+    test('falls back to primary when the cached replica is the last one to become unavailable', async () => {
         const primary = createKnex(successfulCheckup({pg_is_in_recovery: false}));
-        const replicas = Array.from({length: replicaCount}, () =>
-            createKnex(successfulCheckup({pg_is_in_recovery: true})),
-        );
-        const {dispatcher} = createDispatcher([primary, ...replicas], options);
+        const replica = createKnex(successfulCheckup({pg_is_in_recovery: true}));
+        const {dispatcher} = createDispatcher([primary, replica]);
 
-        return {dispatcher, primary, replicas};
-    }
+        const ready = dispatcher.ready();
+        await jest.advanceTimersByTimeAsync(1);
+        await ready;
+        expect(dispatcher.replica).toBe(replica);
 
-    test('routes to the fastest replica when no balancing strategy is provided', async () => {
-        const {dispatcher, primary, replicas} = createReplicaSet(3);
+        dispatcher.connections[1].healthy = false;
 
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 3, 1, 2]);
-
-        expect(new Set(pick(dispatcher, 'replica', 4))).toEqual(new Set([replicas[1]]));
-        expect(dispatcher.primary).toBe(primary);
+        expect(dispatcher.replica).toBe(primary);
     });
 
-    test('fastest does not rotate equally fast replicas', async () => {
-        const {dispatcher, replicas} = createReplicaSet(3, {balancingStrategy: {kind: 'fastest'}});
+    test.each(['primary-replica', 'proxy'])(
+        'replaces an unavailable cached endpoint before the check completes in %s mode',
+        async (topologyMode) => {
+            const row = topologyMode === 'proxy' ? {value: 1} : {pg_is_in_recovery: true};
+            const live = createKnex(successfulCheckup(row, 5));
+            const failed = createKnex(successfulCheckup(row, 2));
+            const {dispatcher} = createDispatcher([live, failed], {
+                topologyMode,
+                healthcheckInterval: 100,
+            });
 
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 1, 1, 2]);
+            const ready = dispatcher.ready();
+            await jest.advanceTimersByTimeAsync(5);
+            await ready;
+            expect(dispatcher.replica).toBe(failed);
 
-        expect(new Set(pick(dispatcher, 'replica', 4))).toEqual(new Set([replicas[0]]));
-    });
+            failed.timeout.mockImplementation(failedCheckup);
+            await jest.advanceTimersByTimeAsync(96);
 
-    test.each([-1, NaN, Infinity, null, '10'])(
-        'rejects an invalid latencyToleranceMs: %p',
-        (latencyToleranceMs) => {
-            // validation runs before any knex instance is created, so no knex mocks are queued
-            expect(
-                () =>
-                    new PGDispatcher({
-                        connections: ['postgresql://user:password@database-0.example/db'],
-                        logger: {info: jest.fn(), error: jest.fn()},
-                        options: {
-                            ...defaultDispatcherOptions,
-                            balancingStrategy: {kind: 'round-robin', latencyToleranceMs},
-                        },
-                    }),
-            ).toThrow('balancingStrategy.latencyToleranceMs must be a non-negative finite number');
+            expect(dispatcher.replica).toBe(live);
         },
     );
 
-    test('uses the validated strategy after the original options are changed', async () => {
-        const balancingStrategy = {kind: 'round-robin', latencyToleranceMs: 10};
-        const {dispatcher, replicas} = createReplicaSet(2, {balancingStrategy});
+    test.each(['primary-replica', 'proxy'])(
+        'chooses within the latency window after each completed check in %s mode',
+        async (topologyMode) => {
+            const random = jest.spyOn(Math, 'random').mockReturnValue(0.99);
+            const row = topologyMode === 'proxy' ? {value: 1} : {pg_is_in_recovery: true};
+            const clients = [12, 22, 23].map((latency) =>
+                createKnex(successfulCheckup(row, latency)),
+            );
+            const {dispatcher} = createDispatcher(clients, {
+                topologyMode,
+                healthcheckInterval: 100,
+                latencyToleranceMs: 10,
+            });
 
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 1, 2]);
-        balancingStrategy.latencyToleranceMs = -1;
+            const ready = dispatcher.ready();
+            await jest.advanceTimersByTimeAsync(23);
+            await ready;
 
-        expect(pick(dispatcher, 'replica', 2)).toEqual(replicas);
-    });
+            expect(dispatcher.replica).toBe(clients[1]);
+            if (topologyMode === 'proxy') {
+                expect(dispatcher.primary).toBe(clients[1]);
+            }
+            expect(random).toHaveBeenCalledTimes(1);
 
-    test('initDB uses the configured strategy to select proxies', async () => {
-        const proxies = [
-            createKnex(successfulCheckup({value: 1})),
-            createKnex(successfulCheckup({value: 1})),
-        ];
-        proxies.forEach((proxy) => knexBuilder.mockImplementationOnce(() => proxy));
+            random.mockReturnValue(0);
+            await jest.advanceTimersByTimeAsync(89);
+            expect(dispatcher.replica).toBe(clients[1]);
 
-        const {db, terminate} = initDB({
-            connectionString: 'postgresql://db-0.example/db,postgresql://db-1.example/db',
-            dispatcherOptions: {
-                topologyMode: 'proxy',
-                healthcheckInterval: 60_000,
-                balancingStrategy: {kind: 'round-robin'},
-            },
-            logger: {info: jest.fn(), error: jest.fn()},
-        });
-        activeDispatchers.push(db);
+            await jest.advanceTimersByTimeAsync(11);
+            expect(dispatcher.replica).toBe(clients[0]);
+            expect(random).toHaveBeenCalledTimes(2);
+        },
+    );
 
-        try {
-            await db.ready();
-            setLatencies(db, [1, 2]);
-
-            expect(pick(db, 'primary', 2)).toEqual(proxies);
-        } finally {
-            process.removeListener('SIGINT', terminate);
-        }
-    });
-
-    test('round-robin with a zero window rotates only equally fast replicas', async () => {
-        const {dispatcher, replicas} = createReplicaSet(3, {
-            balancingStrategy: {kind: 'round-robin', latencyToleranceMs: 0},
-        });
-
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 1, 1, 2]);
-
-        expect(pick(dispatcher, 'replica', 4)).toEqual([
-            replicas[0],
-            replicas[1],
-            replicas[0],
-            replicas[1],
-        ]);
-    });
-
-    test('rotates replicas whose latency is within the tolerance window', async () => {
-        const {dispatcher, replicas} = createReplicaSet(3, {
-            balancingStrategy: {kind: 'round-robin', latencyToleranceMs: 10},
-        });
-
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 2, 12, 13]);
-
-        expect(pick(dispatcher, 'replica', 4)).toEqual([
-            replicas[0],
-            replicas[1],
-            replicas[0],
-            replicas[1],
-        ]);
-    });
-
-    test('round-robin without a window uses every healthy replica regardless of latency', async () => {
-        const primary = createKnex(successfulCheckup({pg_is_in_recovery: false}));
-        const replicas = [0, 30, 60].map((latency) =>
+    test('only equally fast replicas are eligible when the window is omitted', async () => {
+        jest.spyOn(Math, 'random').mockReturnValue(0.99);
+        const replicas = [12, 12, 13].map((latency) =>
             createKnex(successfulCheckup({pg_is_in_recovery: true}, latency)),
         );
-        const unhealthyReplica = createKnex(failedCheckup);
-        const {dispatcher} = createDispatcher([primary, ...replicas, unhealthyReplica], {
-            balancingStrategy: {kind: 'round-robin'},
-        });
+        const {dispatcher} = createDispatcher(replicas);
 
-        await dispatcher.ready();
+        const ready = dispatcher.ready();
+        await jest.advanceTimersByTimeAsync(13);
+        await ready;
 
-        expect(pick(dispatcher, 'replica', 6)).toEqual([...replicas, ...replicas]);
-    });
-
-    test('keeps rotating evenly after the window shrinks', async () => {
-        const {dispatcher, replicas} = createReplicaSet(3, {
-            balancingStrategy: {kind: 'round-robin', latencyToleranceMs: 0},
-        });
-
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 1, 1, 1]);
-
-        pick(dispatcher, 'replica', 2); // position now points at the third replica
-        setLatencies(dispatcher, [1, 1, 1, 100]);
-
-        expect(pick(dispatcher, 'replica', 4)).toEqual([
-            replicas[0],
-            replicas[1],
-            replicas[0],
-            replicas[1],
-        ]);
-    });
-
-    test('proxy mode rotates both roles across proxies within the tolerance window', async () => {
-        const proxies = [0, 1, 2].map(() => createKnex(successfulCheckup({value: 1})));
-        const {dispatcher} = createDispatcher(proxies, {
-            topologyMode: 'proxy',
-            balancingStrategy: {kind: 'round-robin', latencyToleranceMs: 10},
-        });
-
-        await dispatcher.ready();
-        setLatencies(dispatcher, [1, 5, 80]);
-
-        for (const role of ['primary', 'replica']) {
-            expect(new Set(pick(dispatcher, role, 4))).toEqual(new Set(proxies.slice(0, 2)));
-        }
+        expect(dispatcher.replica).toBe(replicas[1]);
     });
 });

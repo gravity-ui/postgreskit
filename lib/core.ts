@@ -4,17 +4,9 @@ import {type Constructor, Model} from 'objection';
 
 import {defaultDispatcherOptions, defaultExLogger, defaultKnexOptions} from './constants';
 import {PGDispatcher} from './dispatcher';
-import type {
-    BalancingStrategy,
-    BaseModel,
-    ExLogger,
-    PGHealthcheckHandler,
-    TopologyMode,
-} from './types';
+import type {BaseModel, ExLogger, PGHealthcheckHandler, TopologyMode} from './types';
 
 export type {
-    BalancingStrategy,
-    FastestBalancingStrategy,
     PGConnectionRole,
     PGConnectionStatus,
     PGHealthcheckHandler,
@@ -22,7 +14,6 @@ export type {
     PGPrimaryReplicaConnectionStatus,
     PGPrimaryReplicaHealthcheckStatus,
     PGProxyHealthcheckStatus,
-    RoundRobinBalancingStrategy,
     TopologyMode,
 } from './types';
 
@@ -33,7 +24,8 @@ export interface CoreDBDispatcherOptions {
     suppressHealthcheckStatusLogs?: boolean;
     beforeTerminate?: () => Promise<void>;
     topologyMode?: TopologyMode;
-    balancingStrategy?: BalancingStrategy;
+    /** Pick randomly among healthy endpoints within this many ms of the fastest. Defaults to 0. */
+    latencyToleranceMs?: number;
 }
 
 export type GetModelParams = {cancelOnTimeout?: boolean; useLimitInFirst?: boolean};
