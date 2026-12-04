@@ -1,5 +1,16 @@
 # Changelog
 
+## [4.0.0](https://github.com/gravity-ui/postgreskit/compare/v3.6.0...v4.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* Remove balancingStrategy. Set latencyToleranceMs directly in dispatcherOptions.
+
+### Features
+
+* replace round-robin with latency-window balancing ([#49](https://github.com/gravity-ui/postgreskit/issues/49)) ([0e2fc7b](https://github.com/gravity-ui/postgreskit/commit/0e2fc7b88772e0c6570562878d3f5c40db1d2928))
+
 ## [3.6.0](https://github.com/gravity-ui/postgreskit/compare/v3.5.1...v3.6.0) (2026-11-20)
 
 
