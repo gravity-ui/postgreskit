@@ -39,6 +39,8 @@ export interface PDConstructorArgs {
 interface PDConnection {
     host: string;
     knex: Knex;
+    healthcheckKnex?: Knex;
+    pendingHealthcheck?: Promise<void>;
     primary: boolean;
     healthy: boolean;
     latency: number;
@@ -47,6 +49,29 @@ interface PDConnection {
 interface PDCheckupResult {
     pingOk: boolean;
     primary: boolean;
+}
+
+function createHealthcheckKnex(
+    connectionString: string,
+    knexOptions: Knex.Config,
+    {isolateHealthcheck, healthcheckTimeout}: PDOptions,
+): Knex | undefined {
+    if (!isolateHealthcheck) {
+        return undefined;
+    }
+
+    return knexBuilder({
+        ...knexOptions,
+        client: 'pg',
+        connection: connectionString,
+        acquireConnectionTimeout: healthcheckTimeout,
+        pool: {
+            ...knexOptions.pool,
+            min: 0,
+            max: 1,
+            acquireTimeoutMillis: healthcheckTimeout,
+        },
+    });
 }
 
 function validateLatencyToleranceMs(latencyToleranceMs: number): number {
@@ -96,9 +121,13 @@ export class PGDispatcher {
                 connection: connectionString,
             });
             onKnexCreated?.(knex);
+
+            const healthcheckKnex = createHealthcheckKnex(connectionString, knexOptions, options);
+
             return {
                 host: url.hostname,
                 knex,
+                healthcheckKnex,
                 primary: false,
                 healthy: false,
                 latency: Infinity,
@@ -152,8 +181,7 @@ export class PGDispatcher {
 
         return Promise.all(
             this.connections.map((c) =>
-                c.knex
-                    .destroy()
+                Promise.all([c.knex.destroy(), c.healthcheckKnex?.destroy()])
                     .then(() => {
                         this.logger.info({
                             message: 'Connection successfully terminated',
@@ -286,14 +314,28 @@ export class PGDispatcher {
         return {pingOk, primary: isPrimary};
     }
 
-    private async checkDatabase(connection: PDConnection) {
+    private checkDatabase(connection: PDConnection): Promise<void> {
+        if (!connection.healthcheckKnex) {
+            return this.runDatabaseCheck(connection);
+        }
+
+        connection.pendingHealthcheck ??= this.runDatabaseCheck(connection).finally(() => {
+            connection.pendingHealthcheck = undefined;
+        });
+
+        return connection.pendingHealthcheck;
+    }
+
+    private async runDatabaseCheck(connection: PDConnection) {
         let deadline: ReturnType<typeof setTimeout> | undefined;
 
         try {
             const startTime = new Date().getTime();
             type RaceCheckupResult = PDCheckupResult | null;
             const checkupResult: RaceCheckupResult = (await Promise.race([
-                Promise.resolve(this.performCheckupQuery(connection.knex)).catch((error) => {
+                Promise.resolve(
+                    this.performCheckupQuery(connection.healthcheckKnex ?? connection.knex),
+                ).catch((error) => {
                     this.logger.error({message: 'Error performing database checkup', error});
                 }),
                 new Promise((resolve) => {

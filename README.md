@@ -60,7 +60,8 @@ export const {db, CoreBaseModel, helpers} = initDB({
 - `logger`: Provide the `info` and `error` callbacks for logging messages
 - `dispatcherOptions`: Settings for connection balancing (none of the options are required)
   - `healthcheckInterval`: Health check interval in milliseconds, default value: 5000ms
-  - `healthcheckTimeout`: Health check interval in milliseconds, default value: 700ms
+  - `healthcheckTimeout`: Health check timeout in milliseconds, default value: 700ms
+  - `isolateHealthcheck`: Run health checks in a dedicated pool per endpoint so application queries cannot exhaust its connections. Each pool opens at most one extra database connection. By default, health checks use the application pool.
   - `suppressStatusLogs`: Boolean value that disables database health-check status logs (useful for developers)
   - `beforeTerminate`: Function called before terminating a connection, must return a Promise
   - `topologyMode`: Connection topology, either `primary-replica` (the default) or `proxy`
