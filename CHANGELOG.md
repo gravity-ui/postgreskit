@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.0.1](https://github.com/gravity-ui/postgreskit/compare/v4.0.0...v4.0.1) (2026-12-04)
+
+
+### chore
+
+* prepare release 4.0.1 ([#51](https://github.com/gravity-ui/postgreskit/issues/51)) ([648fc85](https://github.com/gravity-ui/postgreskit/commit/648fc8518cb23126748b52d1f921f1f79e36e1bf))
+
 ## [4.0.0](https://github.com/gravity-ui/postgreskit/compare/v3.6.0...v4.0.0) (2026-12-04)
 
 
