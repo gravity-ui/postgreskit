@@ -32,6 +32,8 @@ export type PGHealthcheckHandler = (status: PGHealthcheckStatus) => void;
 export interface PDOptions {
     healthcheckInterval: number;
     healthcheckTimeout: number;
+    /** Use a separate pool with at most one connection per endpoint for health checks. */
+    isolateHealthcheck?: boolean;
     suppressStatusLogs: boolean;
     /**
      * suppresses only [Database current status] logs, preserving dispatcher errors and other logs

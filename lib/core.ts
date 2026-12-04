@@ -20,6 +20,8 @@ export type {
 export interface CoreDBDispatcherOptions {
     healthcheckInterval?: number;
     healthcheckTimeout?: number;
+    /** Use a separate pool with at most one connection per endpoint for health checks. */
+    isolateHealthcheck?: boolean;
     suppressStatusLogs?: boolean;
     suppressHealthcheckStatusLogs?: boolean;
     beforeTerminate?: () => Promise<void>;

@@ -65,6 +65,55 @@ afterEach(async () => {
 });
 
 describe('PGDispatcher topology modes', () => {
+    test('isolated health checks establish routing without using the application pools', async () => {
+        const unavailableApplicationPool = () =>
+            Promise.reject(new Error('Application pool is exhausted'));
+        const primary = createKnex(unavailableApplicationPool);
+        const replica = createKnex(unavailableApplicationPool);
+        const primaryHealthcheck = createKnex(successfulCheckup({pg_is_in_recovery: false}));
+        const replicaHealthcheck = createKnex(successfulCheckup({pg_is_in_recovery: true}));
+
+        knexBuilder.mockClear();
+        knexBuilder
+            .mockImplementationOnce(() => primary)
+            .mockImplementationOnce(() => primaryHealthcheck)
+            .mockImplementationOnce(() => replica)
+            .mockImplementationOnce(() => replicaHealthcheck);
+        const connections = ['postgresql://primary.example/db', 'postgresql://replica.example/db'];
+        const dispatcher = new PGDispatcher({
+            connections,
+            logger: {info: jest.fn(), error: jest.fn()},
+            options: {...defaultDispatcherOptions, isolateHealthcheck: true},
+            knexOptions: {pool: {min: 2, max: 20}},
+        });
+
+        try {
+            await dispatcher.ready();
+
+            expect(dispatcher.primary).toBe(primary);
+            expect(dispatcher.replica).toBe(replica);
+            for (const [index, healthcheck] of [primaryHealthcheck, replicaHealthcheck].entries()) {
+                expect(healthcheck.raw).toHaveBeenCalledTimes(1);
+                expect(healthcheck.raw).toHaveBeenCalledWith('SELECT pg_is_in_recovery();');
+                expect(knexBuilder).toHaveBeenNthCalledWith(
+                    index * 2 + 2,
+                    expect.objectContaining({
+                        connection: connections[index],
+                        pool: expect.objectContaining({min: 0, max: 1}),
+                    }),
+                );
+            }
+            expect(primary.raw).not.toHaveBeenCalled();
+            expect(replica.raw).not.toHaveBeenCalled();
+        } finally {
+            await dispatcher.terminate();
+        }
+
+        for (const pool of [primary, primaryHealthcheck, replica, replicaHealthcheck]) {
+            expect(pool.destroy).toHaveBeenCalledTimes(1);
+        }
+    });
+
     test('the default mode keeps the primary/replica health check and routing behavior', async () => {
         const primary = createKnex(successfulCheckup({pg_is_in_recovery: false}));
         const replica = createKnex(successfulCheckup({pg_is_in_recovery: true}));
